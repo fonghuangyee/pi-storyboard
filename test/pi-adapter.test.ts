@@ -2363,4 +2363,78 @@ describe("Container adapter", () => {
     expect(args).toEqual({ path: "original.ts", nested: { value: 1 } });
     handle?.uninstall();
   });
+
+  it("supports Pi 1.6 plain childLines layouts and fails open on malformed childLines", () => {
+    const spacer = { render: vi.fn(() => [""]) };
+    const thinking = { render: vi.fn(() => [" Checking layout"]) };
+    const pi16Assistant = Object.create(AssistantMessageComponent.prototype) as AssistantMessageComponent;
+    const pi16Fields = pi16Assistant as unknown as Record<string, unknown>;
+    pi16Fields.lastMessage = {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "Checking layout" },
+        { type: "toolCall", id: "pi16-call", name: "read", arguments: { path: "pi16.ts" } },
+      ],
+      stopReason: "toolUse",
+    };
+    pi16Fields.isStreaming = false;
+    const pi16Content = {
+      children: [spacer, thinking],
+      childLines: {
+        width: 0,
+        children: [spacer, thinking],
+        parts: [[""], [" Checking layout"]],
+        lines: ["", " Checking layout"],
+      },
+    };
+    pi16Fields.contentContainer = pi16Content;
+    pi16Assistant.render = vi.fn((width: number) => {
+      pi16Content.childLines.width = width;
+      return ["", " Checking layout"];
+    });
+    const pi16Read = tool("read", { path: "pi16.ts" }, result());
+    assignToolCallId(pi16Read, "pi16-call");
+
+    const malformedAssistant = Object.create(AssistantMessageComponent.prototype) as AssistantMessageComponent;
+    const malformedFields = malformedAssistant as unknown as Record<string, unknown>;
+    malformedFields.lastMessage = {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "Checking malformed" },
+        { type: "toolCall", id: "bad-call", name: "read", arguments: { path: "bad.ts" } },
+      ],
+      stopReason: "toolUse",
+    };
+    malformedFields.isStreaming = false;
+    const badContent = {
+      children: [spacer, thinking],
+      childLines: {
+        width: 0,
+        children: [spacer, thinking],
+        entries: [{ kind: "lines", lines: [""] }, { kind: "lines", lines: [" Checking malformed"] }],
+        height: 99,
+      },
+    };
+    malformedFields.contentContainer = badContent;
+    malformedAssistant.render = vi.fn((width: number) => {
+      badContent.childLines.width = width;
+      return ["", " Checking malformed"];
+    });
+    const badRead = tool("read", { path: "bad.ts" }, result());
+    assignToolCallId(badRead, "bad-call");
+
+    const handle = installToolGroupingPatch({ getTheme: () => theme, renderGroup: renderToolGroup });
+    try {
+      const pi16Lines = container(pi16Assistant, pi16Read).render(80);
+      expect(pi16Lines.join("\n")).toContain("◉");
+      expect(pi16Lines.join("\n")).toContain("Read 1 file");
+      expect(pi16Read.render).not.toHaveBeenCalled();
+
+      const fallbackLines = container(malformedAssistant, badRead).render(80);
+      expect(fallbackLines).toEqual(["", " Checking malformed", "native read"]);
+      expect(badRead.render).toHaveBeenCalledOnce();
+    } finally {
+      handle?.uninstall();
+    }
+  });
 });

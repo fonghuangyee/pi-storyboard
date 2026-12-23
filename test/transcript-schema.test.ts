@@ -71,7 +71,9 @@ describe("development transcript schema reference", () => {
     ]);
     expect(defs.AssistantMessage!.allOf![1]!.properties!.stopReason!.not!.const).toBe("pending");
     expect(defs.ToolCall!.properties!.argumentsError).toEqual({ type: "string" });
+    expect(defs.Usage!.properties!.imageOutput).toEqual({ type: "number" });
     expect(defs.Usage!.properties!.cost!.properties!.totalFromProvider).toEqual({ type: "boolean" });
+    expect(defs.BashExecutionMessage!.properties!.fullOutputError).toEqual({ type: "string" });
   });
 });
 

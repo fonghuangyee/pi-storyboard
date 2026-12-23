@@ -64,7 +64,7 @@ describe("presentation settings UI", () => {
           const close = vi.fn((value?: string) => { if (value !== undefined) list.change("max-thinking-roots", value); });
           const editor = limit?.submenu?.(expected === null ? "3" : "Unlimited", close);
           expect(editor?.render(80).join("\n")).toContain("Enter saves all pending changes and reloads");
-          if (expected === null) editor?.handleInput?.("\x04");
+          if (expected === null) editor?.handleInput?.("\x7f");
           editor?.handleInput?.("0");
           editor?.handleInput?.("\n");
           expect(close).not.toHaveBeenCalled();

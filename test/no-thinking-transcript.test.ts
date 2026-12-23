@@ -1,6 +1,6 @@
 import { initTheme, SessionManager } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
-import { Container, Text, type TUI, visibleWidth } from "@earendil-works/pi-tui";
+import { Container, ScrollView, Text, type TUI, visibleWidth } from "@earendil-works/pi-tui";
 import { installToolGroupingPatch } from "../src/pi-adapter.ts";
 import { renderToolGroup } from "../src/renderer.ts";
 import { createNoThinkingTranscriptFixture } from "./support/no-thinking-transcript.ts";
@@ -306,6 +306,41 @@ describe("no-thinking transcript fixture", () => {
       expect(settled).toContain("Fixture failed");
       expect(colors[0]).toBe("success");
       expect(source.content[0]!.type).toBe("toolCall");
+    } finally {
+      handle?.uninstall();
+    }
+  });
+
+  it("preserves ScrollView resize anchoring and native toggle on Pi 1.11 ChildLines", () => {
+    initTheme("dark", false);
+    const fixture = createNoThinkingTranscriptFixture(fakeTui(), process.cwd());
+    const scrollView = new ScrollView(fixture.transcript, { follow: "end", primary: true });
+    let enabled = true;
+    const handle = installToolGroupingPatch({
+      isEnabled: () => enabled,
+      getTheme: () => theme,
+      getSessionProjection: () => buildSessionProjection(fixture),
+      renderGroup: renderToolGroup,
+    });
+    try {
+      const wide = scrollView.render(100);
+      expect(wide.join("\n")).toContain("◉ Thinking...");
+      const requestRender = () => undefined;
+      scrollView.updateLayout(wide.length, 6, requestRender);
+      scrollView.scrollBy(-5);
+      expect(scrollView.scrollTop).toBeLessThan(Math.max(0, wide.length - 6));
+      scrollView.updateLayout(wide.length, 6, requestRender);
+
+      const narrow = scrollView.render(60);
+      expect(narrow.every((line) => visibleWidth(line) <= 60)).toBe(true);
+      expect(() => scrollView.updateLayout(narrow.length, 6, requestRender)).not.toThrow();
+
+      enabled = false;
+      const native = fixture.transcript.render(60);
+      expect(native.join("\n")).not.toContain("◉ Thinking...");
+
+      enabled = true;
+      expect(fixture.transcript.render(60).join("\n")).toContain("◉ Thinking...");
     } finally {
       handle?.uninstall();
     }

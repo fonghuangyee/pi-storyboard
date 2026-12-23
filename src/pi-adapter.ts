@@ -86,6 +86,101 @@ type MouseLayout = {
   children: Array<{ component: Component; height: number }>;
 };
 
+type ChildLinesEntry = {
+  readonly kind: "lines";
+  readonly lines: readonly string[];
+};
+
+type ChildLinesInstance = {
+  readonly width: number;
+  readonly children: readonly Component[];
+  readonly entries: readonly unknown[];
+  readonly height: number;
+  joinLines(): readonly string[];
+  anchorAt(row: number): unknown;
+  rowOf(anchor: unknown): number | undefined;
+};
+
+type ChildLinesConstructor = new (
+  width: number,
+  children: readonly Component[],
+  entries: ChildLinesEntry[],
+) => ChildLinesInstance;
+
+type ChildLinesLayoutMode =
+  | { readonly kind: "class"; readonly ctor: ChildLinesConstructor }
+  | { readonly kind: "parts" }
+  | { readonly kind: "mouseLayout" }
+  | { readonly kind: "unknown" };
+
+function isChildLinesInstance(value: unknown): value is ChildLinesInstance {
+  return (
+    isRecord(value) &&
+    typeof value.width === "number" &&
+    Array.isArray(value.children) &&
+    Array.isArray(value.entries) &&
+    typeof value.height === "number" &&
+    Number.isSafeInteger(value.height) &&
+    value.height >= 0 &&
+    typeof value.joinLines === "function" &&
+    typeof value.anchorAt === "function" &&
+    typeof value.rowOf === "function"
+  );
+}
+
+function isPi16ChildLines(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    Array.isArray(value.parts) &&
+    Array.isArray(value.lines) &&
+    !Array.isArray(value.entries)
+  );
+}
+
+/**
+ * Probe the active Pi Container's native layout format on an empty Container
+ * without touching any live transcript component. Pi 1.11+ uses a ChildLines
+ * class with `entries`/`height`/`anchorAt`/`rowOf`; Pi 1.6 used a plain object
+ * with `parts`/`lines`; older Pi used `mouseLayout`.
+ */
+function detectChildLinesLayoutMode(original: ContainerRender): ChildLinesLayoutMode {
+  try {
+    const probe = new Container();
+    original.call(probe, 1);
+    if (hasOwn(probe, "childLines")) {
+      const sample = (probe as unknown as Record<string, unknown>).childLines;
+      if (
+        isChildLinesInstance(sample) &&
+        typeof sample.constructor === "function" &&
+        sample.constructor !== Object
+      ) {
+        const ctor = sample.constructor as ChildLinesConstructor;
+        const verified = new ctor(1, [], []);
+        if (isChildLinesInstance(verified) && verified.width === 1 && verified.height === 0) {
+          return { kind: "class", ctor };
+        }
+      }
+      if (isPi16ChildLines(sample)) {
+        return { kind: "parts" };
+      }
+      return { kind: "unknown" };
+    }
+    if (hasOwn(probe, "mouseLayout")) {
+      return { kind: "mouseLayout" };
+    }
+    return { kind: "unknown" };
+  } catch {
+    return { kind: "unknown" };
+  }
+}
+
+function resolveChildLinesLayoutMode(state: PatchState): ChildLinesLayoutMode {
+  if (state.childLinesLayoutMode === undefined) {
+    state.childLinesLayoutMode = detectChildLinesLayoutMode(state.original);
+  }
+  return state.childLinesLayoutMode;
+}
+
 /**
  * Container keeps its mouse hit-test layout private. Rebuilding the equivalent
  * layout is necessary when a visual group replaces several direct children;
@@ -96,6 +191,7 @@ function setMouseLayout(
   width: number,
   children: MouseLayout["children"],
   lines: readonly string[],
+  layoutMode: ChildLinesLayoutMode,
 ): void {
   if (hasOwn(container, "childLines")) {
     let offset = 0;
@@ -105,13 +201,35 @@ function setMouseLayout(
       return lines.slice(start, offset);
     });
     if (offset !== lines.length) throw new Error("storyboard mouse heights do not match rendered lines");
-    // Pi 1.6 uses the same layout for mouse dispatch and native render caching.
-    (container as unknown as Record<string, unknown>).childLines = {
-      width,
-      children: children.map(({ component }) => component),
-      parts,
-      lines,
-    };
+    const childComponents = children.map(({ component }) => component);
+    const existing = (container as unknown as Record<string, unknown>).childLines;
+    if (isPi16ChildLines(existing)) {
+      (container as unknown as Record<string, unknown>).childLines = {
+        width,
+        children: childComponents,
+        parts,
+        lines,
+      };
+    } else if (layoutMode.kind === "class") {
+      // Pi 1.11+ uses a ChildLines instance for mouse dispatch, render caching,
+      // and ScrollView resize anchoring.
+      const entries: ChildLinesEntry[] = parts.map((part) => ({ kind: "lines", lines: part }));
+      const next = new layoutMode.ctor(width, childComponents, entries);
+      if (next.height !== lines.length) {
+        throw new Error("storyboard childLines height does not match rendered lines");
+      }
+      (container as unknown as Record<string, unknown>).childLines = next;
+    } else if (layoutMode.kind === "parts") {
+      // Pi 1.6 uses a plain childLines object for mouse dispatch and render caching.
+      (container as unknown as Record<string, unknown>).childLines = {
+        width,
+        children: childComponents,
+        parts,
+        lines,
+      };
+    } else {
+      throw new Error("unknown Pi mouse layout");
+    }
   } else if (hasOwn(container, "mouseLayout")) {
     (container as unknown as { mouseLayout?: MouseLayout }).mouseLayout = { width, children };
   } else {
@@ -133,6 +251,7 @@ type PatchState = {
   owners: number;
   enabled: boolean;
   options?: ToolGroupingPatchOptions;
+  childLinesLayoutMode?: ChildLinesLayoutMode;
 };
 
 type CandidateClassification = {
@@ -886,6 +1005,33 @@ function inspectAssistantMetadata(row: unknown): AssistantMetadata | undefined {
   });
 }
 
+function extractChildEntryLines(entry: unknown, depth = 0): readonly string[] | undefined {
+  if (depth > 16 || !isRecord(entry)) return undefined;
+  if (entry.kind === "lines") {
+    return validRenderedLines(entry.lines) ? entry.lines : undefined;
+  }
+  if (entry.kind === "nested") {
+    const nested = entry.childLines;
+    if (
+      !isRecord(nested) ||
+      !Array.isArray(nested.entries) ||
+      typeof nested.height !== "number" ||
+      !Number.isSafeInteger(nested.height) ||
+      nested.height < 0
+    ) {
+      return undefined;
+    }
+    const collected: string[] = [];
+    for (const subEntry of nested.entries) {
+      const lines = extractChildEntryLines(subEntry, depth + 1);
+      if (lines === undefined) return undefined;
+      collected.push(...lines);
+    }
+    return collected.length === nested.height ? collected : undefined;
+  }
+  return undefined;
+}
+
 /**
  * Reuse the actual native content children after Pi has rendered the
  * AssistantMessageComponent. This is the only additional private shape we
@@ -916,10 +1062,33 @@ function inspectAssistantPresentation(
   ) return undefined;
 
   const layoutChildren: unknown[] = layout.children;
-  const layoutParts: unknown[] | undefined = Array.isArray(layout.parts) ? layout.parts : undefined;
-  const rawLines = usesChildLines && validRenderedLines(layout.lines) ? layout.lines : undefined;
-  if (usesChildLines && (layoutParts?.length !== children.length ||
-    rawLines?.length !== renderedAssistantLines.length)) return undefined;
+  const usesEntries = usesChildLines && Array.isArray(layout.entries);
+  const usesParts = usesChildLines && !usesEntries && Array.isArray(layout.parts);
+  if (usesChildLines && !usesEntries && !usesParts) return undefined;
+
+  const layoutEntries: unknown[] | undefined = usesEntries ? (layout.entries as unknown[]) : undefined;
+  const layoutParts: unknown[] | undefined = usesParts ? (layout.parts as unknown[]) : undefined;
+  let rawLines: readonly string[] | undefined;
+  if (usesEntries) {
+    if (
+      layoutEntries?.length !== children.length ||
+      typeof layout.height !== "number" ||
+      !Number.isSafeInteger(layout.height) ||
+      layout.height !== renderedAssistantLines.length
+    ) return undefined;
+    if (hasOwn(layout, "joined") && layout.joined !== undefined) {
+      if (!validRenderedLines(layout.joined) || layout.joined.length !== renderedAssistantLines.length) {
+        return undefined;
+      }
+      rawLines = layout.joined;
+    }
+  } else if (usesParts) {
+    rawLines = validRenderedLines(layout.lines) ? layout.lines : undefined;
+    if (layoutParts?.length !== children.length || rawLines?.length !== renderedAssistantLines.length) {
+      return undefined;
+    }
+  }
+
   let childCursor = 0;
   let lineCursor = 0;
   const parts: StoryboardAssistantContent[] = [];
@@ -927,14 +1096,23 @@ function inspectAssistantPresentation(
   const consumeChild = (): { child: unknown; lines: string[] } | undefined => {
     const child = children[childCursor];
     const layoutEntry = layoutChildren[childCursor];
-    const part = layoutParts?.[childCursor];
+    const index = childCursor;
     childCursor++;
     if (!child) return undefined;
     let height: number;
-    if (usesChildLines) {
+    if (usesEntries) {
+      if (layoutEntry !== child) return undefined;
+      const part = extractChildEntryLines(layoutEntries?.[index]);
+      if (part === undefined) return undefined;
+      if (rawLines !== undefined && part.some((line, offset) => line !== rawLines[lineCursor + offset])) {
+        return undefined;
+      }
+      height = part.length;
+    } else if (usesParts) {
+      const part = layoutParts?.[index];
       if (layoutEntry !== child || !validRenderedLines(part)) return undefined;
       // Compare to the native child layout: the assistant may add OSC markers to its returned lines.
-      if (part.some((line, index) => line !== rawLines?.[lineCursor + index])) return undefined;
+      if (part.some((line, offset) => line !== rawLines?.[lineCursor + offset])) return undefined;
       height = part.length;
     } else {
       if (!isRecord(layoutEntry) || layoutEntry.component !== child ||
@@ -1565,6 +1743,7 @@ function renderStoryboardIfRequested(
   container: Container,
   width: number,
   options: ToolGroupingPatchOptions,
+  state: PatchState,
 ): StoryboardAttempt {
   const directChildren = container.children.slice();
   if (directChildren.length === 0) return { requested: false };
@@ -2030,8 +2209,9 @@ function renderStoryboardIfRequested(
 
     // Rebuild the private container hit-test list in the original direct-child
     // order. A work span has one proxy anchor and zero-height member rows.
+    const layoutMode = resolveChildLinesLayoutMode(state);
     if (visualMouseChildren !== undefined) {
-      setMouseLayout(container, safeWidth, visualMouseChildren, rendered);
+      setMouseLayout(container, safeWidth, visualMouseChildren, rendered, layoutMode);
     } else {
       const spanMouseChildren: Array<{ component: Component; height: number }> = [];
       for (const child of children) {
@@ -2057,7 +2237,7 @@ function renderStoryboardIfRequested(
         if (!validRenderedLines(lines)) throw new Error("native child returned invalid lines");
         spanMouseChildren.push({ component, height: lines.length });
       }
-      setMouseLayout(container, safeWidth, spanMouseChildren, rendered);
+      setMouseLayout(container, safeWidth, spanMouseChildren, rendered, layoutMode);
     }
     return { requested: true, output: rendered };
   }
@@ -2150,7 +2330,7 @@ function renderStoryboardIfRequested(
     }
   }
 
-  setMouseLayout(container, safeWidth, mouseChildren, rendered);
+  setMouseLayout(container, safeWidth, mouseChildren, rendered, resolveChildLinesLayoutMode(state));
   return { requested: true, output: rendered };
 }
 
@@ -2165,7 +2345,7 @@ function renderPatched(
   }
 
   try {
-    const storyboard = renderStoryboardIfRequested(this, width, options);
+    const storyboard = renderStoryboardIfRequested(this, width, options, state);
     if (storyboard.requested) {
       return storyboard.output ?? invokeOriginal(this, state, width);
     }
@@ -2312,7 +2492,7 @@ function renderPatched(
             if (lines === undefined) throw new Error("native child output missing");
             mouseChildren.push({ component: child, height: lines.length });
           }
-          setMouseLayout(this, width, mouseChildren, rendered);
+          setMouseLayout(this, width, mouseChildren, rendered, resolveChildLinesLayoutMode(state));
           output = rendered;
         }
       }

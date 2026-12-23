@@ -665,7 +665,7 @@ export function renderToolGroup(
   // Native ToolExecutionComponent adds Spacer(1) before every tool row. Keep
   // that same one-line vertical rhythm when several rows become one group.
   // The leading space is Pi's normal one-cell horizontal output padding.
-  const lines = new Spacer(1).render(safeWidth);
+  const lines = [...new Spacer(1).render(safeWidth)];
   lines.push(fit(` ${styled(theme, "toolTitle", title)}`, safeWidth));
 
   for (let rowIndex = 0; rowIndex < group.rows.length; rowIndex++) {
